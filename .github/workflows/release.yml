@@ -1,0 +1,173 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', '.github/**']
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "App directory to build (empty = all)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.matrix.outputs.images }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: matrix
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          APP: ${{ inputs.app }}
+        run: |
+          set -euo pipefail
+          from=""
+          case "$EVENT" in
+            push) from="$BEFORE" ;;
+            pull_request) from="$BASE" ;;
+          esac
+          # an all-zero SHA means a new branch: build everything
+          [ "${from//0/}" = "" ] && from=""
+          changed=""
+          if [ -n "$from" ]; then
+            changed=$(git diff --name-only "$from" "$GITHUB_SHA")
+          fi
+
+          images='[]'
+          for df in $(ls */*/*/Dockerfile | sort -V); do
+            dir=$(dirname "$df")
+            app=${dir%%/*}
+            rest=${dir#*/}
+            ver_dir=${rest%%/*}
+            os=${dir##*/}
+            [ -z "$APP" ] || [ "$APP" = "$app" ] || continue
+            if [ -n "$from" ]; then
+              grep -q "^${app}/${ver_dir}/" <<<"$changed" || continue
+            fi
+            version=$(sed -n 's/^ENV APP_VERSION="\(.*\)" .*/\1/p' "$df")
+            revision=$(sed -n 's/^ *IMAGE_REVISION="\(.*\)" .*/\1/p' "$df")
+            newest=$(ls -d "$app"/*/ | xargs -n1 basename | sort -V | tail -1)
+            latest=false
+            [ "$newest" = "$ver_dir" ] && latest=true
+            images=$(jq -c \
+              --arg app "$app" --arg dir "$dir" --arg v "$version" \
+              --arg r "$revision" --arg os "$os" --argjson l "$latest" \
+              '. + [{app:$app, dir:$dir, slug:($dir|gsub("/";"-")),
+                     version:$v, revision:$r, os:$os, latest:$l}]' \
+              <<<"$images")
+          done
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+          echo "$images" | jq .
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.images != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.discover.outputs.images) }}
+        platform:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.platform.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image.app }}
+      PUSH: ${{ github.event_name != 'pull_request' }}
+      CACHE: ${{ matrix.image.slug }}-${{ matrix.platform.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set image output
+        run: |
+          o="type=image,name=$IMAGE,push-by-digest=true"
+          o="$o,name-canonical=true,push=$PUSH"
+          echo "OUTPUTS=$o" >> "$GITHUB_ENV"
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.image.dir }}
+          platforms: linux/${{ matrix.platform.arch }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          outputs: ${{ env.OUTPUTS }}
+          cache-from: type=gha,scope=${{ env.CACHE }}
+          cache-to: type=gha,mode=max,scope=${{ env.CACHE }}
+      - name: Export digest
+        if: env.PUSH == 'true'
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        if: env.PUSH == 'true'
+        with:
+          name: digests-${{ env.CACHE }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [discover, build]
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.discover.outputs.images) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image.app }}
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ matrix.image.slug }}-*
+          merge-multiple: true
+      - name: Publish multi-arch manifest
+        working-directory: /tmp/digests
+        env:
+          VERSION: ${{ matrix.image.version }}
+          REVISION: ${{ matrix.image.revision }}
+          OS: ${{ matrix.image.os }}
+          LATEST: ${{ matrix.image.latest }}
+        run: |
+          set -euo pipefail
+          tags=("$VERSION-$OS-r$REVISION" "$VERSION")
+          tags+=("${VERSION%.*}" "${VERSION%%.*}")
+          [ "$LATEST" = true ] && tags+=(latest)
+          args=()
+          # os-shell's major.minor and major tags collapse to the same value
+          for t in $(printf '%s\n' "${tags[@]}" | awk '!seen[$0]++'); do
+            args+=(-t "$IMAGE:$t")
+          done
+          docker buildx imagetools create "${args[@]}" \
+            $(printf "$IMAGE@sha256:%s " *)
+          docker buildx imagetools inspect "$IMAGE:${tags[0]}"
